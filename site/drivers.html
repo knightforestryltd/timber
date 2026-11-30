@@ -399,7 +399,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { if (shift && !shift.submittedPending) LS.set('kfDrvHiddenAt', Date.now()); return; }
   const hid = LS.get('kfDrvHiddenAt', 0); LS.del('kfDrvHiddenAt');
   if (shift && !shift.submittedPending) {
-    keepAwake(); startWatch();
+    keepAwake(); startWatch(); try { stoppedCheck(Date.now()); } catch (e) {}
     if (hid && Date.now() - hid > 3 * 60000 && !bgWatch) {
       shift.gpsGaps = shift.gpsGaps || []; shift.gpsGaps.push({ from: new Date(hid).toISOString(), to: new Date().toISOString() }); saveShiftLocal();
       toast(`The app was closed or in the background for ${fmtH((Date.now() - hid) / 3600000)}. GPS was not recorded in that time. Keep this app open on the screen during your shift.`);
@@ -408,23 +408,33 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-/* ---- automatic duty status from GPS ---- */
-let anchor = LS.get('kfDrvAnchor', null), fastCount = 0;
+/* ---- automatic duty status from GPS ----
+   v14.5: the "stopped" clock is kept by an anchor (where the truck stopped, when, and the last fix that was still there).
+   - GPS wander while parked (trees, cab roof, poor signal) no longer restarts the clock: a fix only counts as "moved" when it is
+     further than the stop radius plus both fixes' accuracy, or reports moving speed, on two readings in a row.
+   - The clock only counts up to 5 minutes past the last fix that saw the truck still, so a phone that lost GPS never invents a stop.
+   - When the truck leaves, the stop is settled first (up to the last still fix), so a stop the phone slept through is still logged.
+   - A stop already past the Off Duty time when first seen is logged as Off Duty straight away. ---- */
+let anchor = LS.get('kfDrvAnchor', null), fastCount = 0, farCount = 0, farFirst = null;
+const MOVE_KPH = 10, STILL_KPH = 5, SEEN_GRACE_MS = 5 * 60000;
 function saveAnchor() { LS.set('kfDrvAnchor', anchor); }
+function newAnchor(pos, at, seen) { anchor = pos && pos.lat != null ? { lat: pos.lat, lon: pos.lon, acc: Math.min(150, pos.acc || 0), at, seen: seen || at } : null; farCount = 0; farFirst = null; saveAnchor(); }
+function stopMinutes(now) { if (!anchor) return 0; const seen = anchor.seen || anchor.at; return Math.max(0, Math.min(now, seen + SEEN_GRACE_MS) - anchor.at) / 60000; }
 function canAuto() { return shift && !shift.submittedPending && session && +rulesAll().autoStatus !== 0; }
 function addEvent(ev) { ev.id = ev.id || newId(); ev.hm = hm(new Date(ev.t)); shift.events.push(ev); normalize(shift); queuePoint(true, ev.s); return ev; }
 function lastEvent() { return shift.events[shift.events.length - 1]; }
 async function fillPlace(ev) { if (ev.lat == null) return; const p = await placeFor(ev.lat, ev.lon); if (!shift) return; const e = shift.events.find(x => x.id === ev.id); if (e && !e.place) { e.place = p; saveShiftLocal(); if (tab === 'drivers' && !$('sheetOv').classList.contains('show')) renderShiftHome(); } }
 function autoCheck(fix) {
   try { trailAdd(fix); tripAuto(fix); } catch (e) {}
-  if (!canAuto() || !fix) return;
+  if (!canAuto() || !fix || fix.lat == null) return;
   const r = rulesAll(), now = Date.now(), st = curStatus();
   const goodFix = !fix.acc || fix.acc <= 150;
   // moving faster than the driving speed on two readings in a row = Driving
   if (goodFix && fix.kph != null && fix.kph > +r.driveKph) fastCount++; else if (fix.kph != null) fastCount = 0;
   if (fastCount >= 2) {
-    anchor = { lat: fix.lat, lon: fix.lon, at: now }; saveAnchor();
-    if (st !== 'D') {
+    if (anchor && stopMinutes(anchor.seen || anchor.at) > 0) stoppedCheck(anchor.seen || anchor.at);   // settle the stop that just ended
+    newAnchor(fix, now);
+    if (curStatus() !== 'D') {
       const ev = addEvent({ t: new Date(now).toISOString(), s: 'D', label: 'Driving', lat: fix.lat, lon: fix.lon, place: '', note: 'Auto: moving ' + Math.round(fix.kph) + ' km/h', auto: 'move' });
       stamp(shift, now); saveShiftLocal(); fillPlace(ev); pushShift(); renderIfHome();
       const noPre = !shift.pretrip || !shift.pretrip.done;
@@ -434,30 +444,58 @@ function autoCheck(fix) {
     return;
   }
   if (!goodFix) return;
-  if (!anchor || hav(anchor.lat, anchor.lon, fix.lat, fix.lon) > +r.stillMeters) { anchor = { lat: fix.lat, lon: fix.lon, at: now }; saveAnchor(); return; }
-  stoppedCheck(now);
-}
-function stoppedCheck(now) {
-  if (!canAuto() || !anchor) return;
-  const r = rulesAll(), st = curStatus(), le = lastEvent(), stoppedMin = (now - anchor.at) / 60000;
-  if (st === 'D' && stoppedMin >= +r.stillMinutes) {
-    const t = Math.max(anchor.at, tms(le.t) + 1000);
-    const ev = addEvent({ t: new Date(t).toISOString(), s: 'ON', label: 'On Duty (not driving)', lat: anchor.lat, lon: anchor.lon, place: '', note: `Auto: stopped ${r.stillMinutes} min`, auto: 'stop', stopAt: anchor.at });
-    stamp(shift, now); saveShiftLocal(); fillPlace(ev); pushShift(); renderIfHome();
-    toast(`Stopped ${r.stillMinutes} minutes: logged <b>On Duty (not driving)</b> from ${ev.hm}. After ${r.offMinutes} minutes stopped it changes to Off Duty.`, [{ t: 'Still driving', ghost: true, fn: () => undoAuto(ev.id) }, { t: 'Off Duty now', ghost: true, fn: () => changeStatus('OFF') }, { t: 'OK' }]);
+  if (!anchor) { newAnchor(fix, now); return; }
+  const dist = hav(anchor.lat, anchor.lon, fix.lat, fix.lon), lim = Math.max(+r.stillMeters || 100, Math.min(250, (fix.acc || 0) + (anchor.acc || 0)));
+  const moving = fix.kph != null && fix.kph >= MOVE_KPH, still = fix.kph != null && fix.kph < STILL_KPH;
+  if (moving || (dist > lim && !still) || dist > Math.max(500, 3 * lim)) {   // wander is never kilometres
+    if (++farCount === 1) { farFirst = { fix, at: now }; return; }
+    // really left: settle the stop, then start a new one (from the first fix here when both agree the truck is now still at this spot)
+    stoppedCheck(anchor.seen || anchor.at);
+    const f0 = farFirst, sameSpot = f0 && !moving && hav(f0.fix.lat, f0.fix.lon, fix.lat, fix.lon) <= Math.max(250, 2 * lim);
+    if (sameSpot) newAnchor(f0.fix, f0.at, now); else newAnchor(fix, now);
     return;
   }
-  if (st === 'ON' && le.auto === 'stop' && !le.keep && le.stopAt === anchor.at && stoppedMin >= +r.offMinutes) {
-    const before = { t: le.t, s: le.s };
-    le.s = 'OFF'; le.label = 'Off Duty'; le.note = `Auto: stopped ${r.offMinutes} min`; le.auto = 'stopoff';
-    stamp(shift, now); saveShiftLocal(); pushShift(); renderIfHome();
-    toast(`Stopped ${r.offMinutes} minutes: logged <b>Off Duty</b> from ${le.hm}.`, [{ t: 'Keep On Duty', ghost: true, fn: () => { const e = shift.events.find(x => x.id === le.id); if (e) { e.s = before.s; e.label = 'On Duty (not driving)'; e.note = 'Auto: stopped, kept on duty'; e.auto = 'stop'; e.keep = true; stamp(shift, Date.now()); saveShiftLocal(); pushShift(); renderIfHome(); } } }, { t: 'OK' }]);
+  farCount = 0; anchor.seen = now; saveAnchor();
+  stoppedCheck(now);
+}
+function keepOnDuty(id) {
+  const e = shift && shift.events.find(x => x.id === id); if (!e) return;
+  e.s = 'ON'; e.label = 'On Duty (not driving)'; e.note = 'Auto: stopped, kept on duty'; e.auto = 'stop'; e.keep = true;
+  stamp(shift, Date.now()); saveShiftLocal(); pushShift(); renderIfHome();
+}
+function stoppedCheck(now) {
+  if (!canAuto() || !anchor || !shift.events.length) return;
+  const r = rulesAll(), st = curStatus(), le = lastEvent(), stoppedMin = stopMinutes(now);
+  const onMin = +r.stillMinutes > 0 ? +r.stillMinutes : 15, offMin = +r.offMinutes > 0 ? +r.offMinutes : 30;
+  if (st === 'D' && stoppedMin >= onMin) {
+    const off = stoppedMin >= offMin, t = Math.max(anchor.at, tms(le.t) + 1000);
+    const ev = addEvent({ t: new Date(t).toISOString(), s: off ? 'OFF' : 'ON', label: off ? 'Off Duty' : 'On Duty (not driving)', lat: anchor.lat, lon: anchor.lon, place: '', note: `Auto: stopped ${off ? offMin : onMin} min`, auto: off ? 'stopoff' : 'stop', stopAt: anchor.at });
+    stamp(shift, Date.now()); saveShiftLocal(); fillPlace(ev); pushShift(); renderIfHome();
+    if (off) toast(`Stopped ${offMin} minutes: logged <b>Off Duty</b> from ${ev.hm}.`, [{ t: 'Keep On Duty', ghost: true, fn: () => keepOnDuty(ev.id) }, { t: 'Still driving', ghost: true, fn: () => undoAuto(ev.id) }, { t: 'OK' }]);
+    else toast(`Stopped ${onMin} minutes: logged <b>On Duty (not driving)</b> from ${ev.hm}. After ${offMin} minutes stopped it changes to Off Duty.`, [{ t: 'Still driving', ghost: true, fn: () => undoAuto(ev.id) }, { t: 'Off Duty now', ghost: true, fn: () => changeStatus('OFF') }, { t: 'OK' }]);
+    return;
+  }
+  // the On Duty this stop logged becomes Off Duty once the truck has been stopped offMinutes (same stop: it started where the anchor did)
+  if (st === 'ON' && le.auto === 'stop' && !le.keep && Math.abs((+le.stopAt || 0) - anchor.at) < 1000 && stoppedMin >= offMin) {
+    le.s = 'OFF'; le.label = 'Off Duty'; le.note = `Auto: stopped ${offMin} min`; le.auto = 'stopoff';
+    normalize(shift); queuePoint(true, 'OFF'); stamp(shift, Date.now()); saveShiftLocal(); pushShift(); renderIfHome();
+    toast(`Stopped ${offMin} minutes: logged <b>Off Duty</b> from ${le.hm}.`, [{ t: 'Keep On Duty', ghost: true, fn: () => keepOnDuty(le.id) }, { t: 'OK' }]);
   }
 }
 function undoAuto(id) {
   if (!shift) return; const i = shift.events.findIndex(x => x.id === id); if (i < 0) return;
-  shift.events.splice(i, 1); anchor = lastPos ? { lat: lastPos.lat, lon: lastPos.lon, at: Date.now() } : null; saveAnchor(); fastCount = 0;
+  shift.events.splice(i, 1); newAnchor(lastPos, Date.now()); fastCount = 0;
   stamp(shift, Date.now()); saveShiftLocal(); pushShift(); renderIfHome();
+}
+// shown on the shift screen so the driver can see the stop being timed
+function stopText() {
+  if (!shift || !canAuto() || !anchor) return '';
+  const st = curStatus(), le = lastEvent(), m = Math.floor(stopMinutes(Date.now())), r = rulesAll();
+  const onMin = +r.stillMinutes > 0 ? +r.stillMinutes : 15, offMin = +r.offMinutes > 0 ? +r.offMinutes : 30;
+  if (m < 1) return '';
+  if (st === 'D') return `Stopped ${m} min · On Duty at ${onMin} min, Off Duty at ${offMin} min`;
+  if (st === 'ON' && le && le.auto === 'stop' && !le.keep) return `Stopped ${m} min · Off Duty at ${offMin} min`;
+  return '';
 }
 function agoText(t) { const m = Math.round((Date.now() - tms(t)) / 60000); if (!(m >= 0)) return ''; if (m < 1) return 'just now'; if (m < 60) return m + ' min ago'; const h = Math.floor(m / 60); return h < 24 ? h + ' h ' + (m % 60) + ' min ago' : new Date(t).toLocaleString(); }
 function renderIfHome() { if (tab === 'drivers' && shift && !$('sheetOv').classList.contains('show')) renderShiftHome(); }
@@ -684,7 +722,7 @@ function renderStart() {
     const pos = await getPosition();
     const ev = { id: newId(), t: new Date(Math.min(offFrom, now.getTime())).toISOString(), s: 'OFF', label: 'Off Duty' + (lc ? ' (since last shift)' : ''), lat: pos ? pos.lat : null, lon: pos ? pos.lon : null, place: '', note: '' };
     shift.events.push(ev); normalize(shift);
-    anchor = pos ? { lat: pos.lat, lon: pos.lon, at: Date.now() } : null; saveAnchor(); LS.set('kfDrvPtAt', 0);
+    newAnchor(pos, Date.now()); LS.set('kfDrvPtAt', 0);
     LS.del('kfDrvTrail');
     stamp(shift, Date.now()); saveShiftLocal(); queuePoint(true, 'OFF'); renderDrivers(); keepAwake();
     if (uo && uo.alerts && uo.alerts.length) toast('<b>Reminder for ' + esc(un) + '</b><br>' + uo.alerts.map(a => esc(a.text)).join('<br>'));
@@ -713,7 +751,7 @@ function renderShiftHome() {
   v.innerHTML = yardCardHtml() + `<div class="small" style="margin-bottom:8px"><span class="badge ${online ? 'on' : 'off'}" id="netBadge">${online ? 'Online' : 'Offline'}</span><span class="badge" id="gpsBadge">GPS…</span><span class="badge" id="wakeBadge">…</span>${dirty ? '<span class="badge off">Not yet synced</span>' : ''} ${esc(shift.driverName)} · ${esc(shift.unit)} ${shift.plate ? '· ' + esc(shift.plate) : ''}</div>
     ${oldScript ? '<div class="notice">The office Drivers script is the old version. Logging works, but edits sync, village names, history and the map need the update (Settings has the steps).</div>' : ''}
     ${unitAlertsHtml(unitObj(shift.unit))}
-    <div class="stat ${st}"><div class="small">Current duty status · since ${esc(last.hm)}${last.auto ? ' · set by GPS' : ''}</div><div class="big">${STATUS[st]}</div><div class="sub">${esc(last.place || 'location not recorded')} · ${since}</div></div>
+    <div class="stat ${st}"><div class="small">Current duty status · since ${esc(last.hm)}${last.auto ? ' · set by GPS' : ''}</div><div class="big">${STATUS[st]}</div><div class="sub">${esc(last.place || 'location not recorded')} · ${since}</div>${stopText() ? `<div class="sub" id="stopTxt">${esc(stopText())}</div>` : ''}</div>
     <div class="sbtn-grid">${['D', 'ON', 'OFF', 'SB'].map(s => `<button class="sbtn ${s === st ? 'cur' : ''}" data-st="${s}">${SHORT[s]}${s === 'D' ? '<small>pre-trip first</small>' : s === 'ON' ? '<small>not driving</small>' : ''}</button>`).join('')}</div>
     <div><span class="chip" id="ruleChip">Rules: ${esc(L.setName)} · change</span></div>
     <div class="meters">${ms.map(m => { if (m.txt) return `<div class="meter ${m.cls}" style="grid-column:1/-1"><div class="lab">${esc(m.k)}</div><div class="val">${esc(m.txt)}</div><div class="small">${esc(m.sub)}</div><div class="bar"><i style="width:${m.pct}%"></i></div></div>`; const p = Math.min(100, m.used / m.max * 100), left = m.max - m.used, cls = left <= 0 ? 'over' : left <= 1 ? 'warn' : ''; return `<div class="meter ${cls}"><div class="lab">${m.k}</div><div class="val">${fmtH(Math.abs(left))} ${left < 0 ? 'over' : 'left'}</div><div class="bar"><i style="width:${p}%"></i></div></div>`; }).join('')}</div>
@@ -755,7 +793,7 @@ async function changeStatus(s) {
       if (s === 'D' && shift.pretrip && shift.pretrip.defects && !confirm('The pre-trip reported defects. Drive anyway? The office will be told.')) return;
       const now = new Date();
       addEvent({ t: now.toISOString(), s, label: STATUS[s], lat: pos ? pos.lat : null, lon: pos ? pos.lon : null, place: $('csPlace').value.trim(), note: $('csNote').value.trim() });
-      anchor = pos ? { lat: pos.lat, lon: pos.lon, at: Date.now() } : null; saveAnchor(); fastCount = 0;
+      newAnchor(pos, Date.now()); fastCount = 0;
       stamp(shift, Date.now()); saveShiftLocal(); closeSheet(); renderShiftHome(); await pushShift();
     };
   });
@@ -929,29 +967,44 @@ function makeSig(cv, existing) {
 }
 
 /* ---------- trips (from Dispatch) ---------- */
+// v14.5: a load the office assigned to this driver shows even before Dispatch starts it (no Load ID yet). Until then the trip
+// is kept under the load's booking id (Statistics matches either); it takes the Load ID as soon as Dispatch gives one.
+function tripRows(list) { return (list || []).filter(x => x && (x.loadId || x.bookingId)); }
+function upgradeTripIds(rows) {
+  if (!shift || !rows) return;
+  let changed = false;
+  (shift.trips || []).forEach(t => { if (!t.bookingId || t.loadId !== t.bookingId) return; const x = rows.find(y => String(y.bookingId) === String(t.bookingId) && y.loadId); if (x) { t.loadId = String(x.loadId); changed = true; } });
+  if (changed) { saveShiftLocal(); pushShift(); }
+}
+async function refreshTripIds() {
+  if (!shift || !(shift.trips || []).some(t => t.bookingId && t.loadId === t.bookingId) || !serverV14()) return;
+  const r = await api(Object.assign({ action: 'myTrips' }, sAuth()), 15000); if (r.status === 'ok') upgradeTripIds(tripRows(r.rows));
+}
 async function openTrips() {
   const s = mainSettings(), url = s.sheetsUrl;
-  openSheet(`<h3>Trips from Dispatch</h3><p class="small">Loads with a Load ID for today (0:00–24:00) appear here. Tick the ones you hauled on this log.</p><div id="tpList" class="small">Loading…</div>
+  openSheet(`<h3>Trips from Dispatch</h3><p class="small">Loads the office assigned to you, and today's started loads, appear here. Tick the ones you haul on this log.</p><div id="tpList" class="small">Loading…</div>
     <label>Add a trip ID by hand</label><div style="display:flex;gap:8px"><input id="tpMan" placeholder="e.g. KF-2026-1123-001"><button class="btn" id="tpAdd" style="min-width:80px">Add</button></div><div class="btnrow"><button class="btn" id="tpDone">Done</button></div>`, async box => {
     $('tpDone').onclick = () => { saveShiftLocal(); closeSheet(); renderShiftHome(); pushShift(); };
     if (serverV14()) { const db = document.createElement('button'); db.className = 'btn btn-outline'; db.textContent = 'Drop at yard'; db.style.cssText = 'width:100%;margin-top:8px'; db.onclick = openYardDrop; $('tpDone').parentNode.parentNode.insertBefore(db, $('tpDone').parentNode); }
     $('tpAdd').onclick = () => { const v = $('tpMan').value.trim(); if (v && !shift.trips.some(t => t.loadId === v)) shift.trips.push({ loadId: v, customer: '', manual: true }); $('tpMan').value = ''; draw(); };
     let rows = [];
-    if (serverV14()) { const r = await api(Object.assign({ action: 'myTrips' }, sAuth())); if (r.status === 'ok') { rows = (r.rows || []).filter(x => x.loadId); if (r.base) { ctx.base = r.base; LS.set('kfDrvCtx', ctx); } } else if (r.status === 'offline') rows = null; }
-    else if (url) { try { const r = await fetch(url); const j = await r.json(); rows = (j.rows || []).filter(x => x.loadId); } catch (e) { rows = null; } }
+    if (serverV14()) { const r = await api(Object.assign({ action: 'myTrips' }, sAuth())); if (r.status === 'ok') { rows = tripRows(r.rows); if (r.base) { ctx.base = r.base; LS.set('kfDrvCtx', ctx); } } else rows = null; }
+    else if (url) { try { const r = await fetch(url); const j = await r.json(); rows = tripRows(j.rows); } catch (e) { rows = null; } }
+    upgradeTripIds(rows);
     const dayTag = new Date(); const tag = dayTag.getFullYear() + '-' + pad(dayTag.getMonth() + 1) + pad(dayTag.getDate());
     const shiftDays = (shift.days || []).map(d => d.date.slice(0, 4) + '-' + d.date.slice(5, 7) + d.date.slice(8, 10));
     function draw() {
       if (!$('tpList')) return;
       const chosen = new Set(shift.trips.map(t => t.loadId)); let html = '';
-      if (rows === null || !url) html += '<div class="notice">Could not load Dispatch (offline or no link). You can still add trip IDs by hand.</div>';
+      if (rows === null || (!url && !serverV14())) html += '<div class="notice">Could not load Dispatch (offline or no link). You can still add trip IDs by hand.</div>';
       const mine = n => String(n || '').toLowerCase() === String(session.name || '').toLowerCase();
-      const today = (rows || []).filter(x => mine(x.driverName) || shiftDays.some(d => String(x.loadId).includes(d)) || String(x.loadId).includes(tag) || String(x.status).toLowerCase() === 'started').sort((a, b) => (mine(b.driverName) ? 1 : 0) - (mine(a.driverName) ? 1 : 0));
-      html += today.map(x => `<label class="li" style="display:flex;gap:10px;align-items:center;margin:0 0 8px"><input type="checkbox" style="width:24px;min-height:24px;margin:0" data-id="${esc(x.loadId)}" data-c="${esc(x.customerName || '')}" data-l="${esc(x.location || '')}" data-sp="${esc(x.species || '')}" data-geo="${esc(JSON.stringify({ pLat: x.pickupLat, pLon: x.pickupLon, cLat: x.placeLat, cLon: x.placeLon }))}" ${chosen.has(x.loadId) ? 'checked' : ''}><span><b>${esc(x.loadId)}</b> · ${esc(x.customerName || '')}${mine(x.driverName) ? ' <span class="tag ok">assigned to you</span>' : ''}<br><span class="small">${esc(x.species || '')} · ${esc(x.location || '')} · ${esc(x.status || '')}</span></span></label>`).join('');
-      if (rows && !today.length) html += '<div class="small">No started loads for today in Dispatch.</div>';
+      const recent = x => !/^(delivered|paid)$/i.test(String(x.status || '')) || !x.deliveredAt || String(x.deliveredAt).slice(0, 10) >= shift.date;
+      const today = (rows || []).filter(x => (mine(x.driverName) && recent(x)) || shiftDays.some(d => String(x.loadId).includes(d)) || String(x.loadId).includes(tag) || String(x.status).toLowerCase() === 'started').sort((a, b) => (mine(b.driverName) ? 1 : 0) - (mine(a.driverName) ? 1 : 0));
+      html += today.map(x => `<label class="li" style="display:flex;gap:10px;align-items:center;margin:0 0 8px"><input type="checkbox" style="width:24px;min-height:24px;margin:0" data-id="${esc(x.loadId || x.bookingId)}" data-b="${esc(x.bookingId || '')}" data-c="${esc(x.customerName || '')}" data-l="${esc(x.location || '')}" data-sp="${esc(x.species || '')}" data-geo="${esc(JSON.stringify({ pLat: x.pickupLat, pLon: x.pickupLon, cLat: x.placeLat, cLon: x.placeLon }))}" ${chosen.has(x.loadId || x.bookingId) ? 'checked' : ''}><span><b>${esc(x.loadId || 'Not started yet')}</b> · ${esc(x.customerName || '')}${mine(x.driverName) ? ' <span class="tag ok">assigned to you</span>' : ''}<br><span class="small">${esc(x.species || '')} · ${esc(x.location || '')} · ${esc(x.status || '')}${x.requestedDate ? ' · for ' + esc(x.requestedDate) : ''}${x.address ? ' · to ' + esc(x.address) : ''}</span></span></label>`).join('');
+      if (rows && !today.length) html += '<div class="small">No loads assigned to you and no started loads for today in Dispatch.</div>';
       const manual = shift.trips.filter(t => t.manual); if (manual.length) html += '<div class="small" style="margin-top:8px">Added by hand:</div>' + manual.map(t => `<div class="li">${esc(t.loadId)} <button class="btn btn-sm btn-outline" data-rm="${esc(t.loadId)}" style="float:right">Remove</button></div>`).join('');
       $('tpList').innerHTML = html;
-      $('tpList').querySelectorAll('input[type=checkbox]').forEach(c => c.onchange = () => { if (c.checked) { if (!shift.trips.some(t => t.loadId === c.dataset.id)) shift.trips.push({ loadId: c.dataset.id, customer: c.dataset.c, location: c.dataset.l, species: c.dataset.sp, geo: (() => { try { return JSON.parse(c.dataset.geo); } catch (e) { return null; } })(), stages: [] }); } else shift.trips = shift.trips.filter(t => t.loadId !== c.dataset.id); saveShiftLocal(); });
+      $('tpList').querySelectorAll('input[type=checkbox]').forEach(c => c.onchange = () => { if (c.checked) { if (!shift.trips.some(t => t.loadId === c.dataset.id)) shift.trips.push({ loadId: c.dataset.id, bookingId: c.dataset.b || '', customer: c.dataset.c, location: c.dataset.l, species: c.dataset.sp, geo: (() => { try { return JSON.parse(c.dataset.geo); } catch (e) { return null; } })(), stages: [] }); } else shift.trips = shift.trips.filter(t => t.loadId !== c.dataset.id); saveShiftLocal(); });
       $('tpList').querySelectorAll('[data-rm]').forEach(b => b.onclick = () => { shift.trips = shift.trips.filter(t => t.loadId !== b.dataset.rm); draw(); });
       saveShiftLocal();
     }
@@ -997,6 +1050,7 @@ const fuelLper100 = sh => { const km = (+sh.endOdo || 0) - (+sh.startOdo || 0), 
 
 /* ---------- close + submit ---------- */
 function openClose() {
+  refreshTripIds().catch(() => {});
   if (!shift.pretrip || !shift.pretrip.done) { if (!confirm('No pre-trip was completed on this shift. Close the shift anyway?')) return; }
   stamp(shift, Date.now());
   openSheet(`<h3>Close shift &amp; submit</h3><div class="small">Driving ${fmtH(shift.drivingHrs)} · On duty ${fmtH(shift.onDutyHrs)} · Starting odometer ${esc(shift.startOdo)} km</div>
