@@ -60,6 +60,32 @@ const ROUTES = { routes: [
     eq([Math.round(o.total * 100) / 100, o.km, o.driveHours, o.totalHours, o.billedHours], [1684.37, 64, 1.67, 2.67, 2.6], 'booked: $1684.37, 64 km, billed 2.6 h (route 3), cycle still 1.67 / 2.67 h');
   });
 
+  await agroup('Q5. Dead-head: home base -> pickup km x $/km, shown as more hours', async () => {
+    check(await p.$('#deadheadCb') && /Dead-head/.test(await p.textContent('#speciesFilter')), 'Dead-head box next to Split');
+    await p.check('#deadheadCb'); await p.waitForTimeout(300);
+    check(/set a dead-head rate in Settings first/.test(await p.textContent('#deadheadNote')), 'no rate yet: says to set one');
+    await p.evaluate(() => showView('settings')); await p.waitForTimeout(300);
+    check(!!(await p.$('#setDeadheadRate')), 'Settings has "Dead-head rate ($/km, home base -> pickup)"');
+    await p.evaluate(() => { document.getElementById('setDeadheadRate').value = '2'; document.getElementById('btnSaveSettings').click(); }); await p.waitForTimeout(2500);   // the settings section is folded on this test device
+    eq(seed.rt.get({ svc: 'sync', k: seed.key }).deadheadRate, 2, 'the rate is saved for the company');
+    await p.evaluate(() => showView('quote')); await p.waitForTimeout(300);
+    await p.click('#btnCalculate'); await p.waitForSelector('text=$1774', { timeout: 15000 });
+    check(/incl\. dead-head 55\.0 km/.test(await p.textContent('#results')), 'price box says "incl. dead-head 55.0 km"');
+    await p.fill('#customerName', 'Dead Head');
+    if (!(await p.$('.price-chip.selected'))) await p.click('text=$1774');
+    check(await p.$eval('.price-chip.selected', x => /\$1774/.test(x.textContent)), 'option selected at $1774');
+    await p.click('#btnBookLoad'); await p.waitForSelector('#notesModal.show'); await p.waitForTimeout(300); await p.click('#btnNotesOk'); await p.waitForTimeout(1500);
+    const o = bookings[bookings.length - 1].options[0], bd = o.bookingData || {};
+    eq([Math.round(o.total * 100) / 100, o.billedHours, o.totalHours, o.driveHours], [1773.66, 3.4167, 2.67, 1.67], 'booked $1773.66; billed 3.4167 h (2.5 + $110 / $120); cycle time unchanged');
+    eq([bd.deadhead && bd.deadhead.km, bd.deadhead && bd.deadhead.rate, bd.deadhead && bd.deadhead.charge], [55, 2, 110], 'booking details keep 55 km x $2 = $110');
+    const l = seed.rt.get({ svc: 'loads', k: seed.key }).rows.find(x => x.customerName === 'Dead Head') || {};
+    const sub = Number(l.billedHours) * 120 + (Number(l.km) * 2 / 100) * 45 * 1.6 + 20 * 60;
+    eq(Math.round(sub * 1.05 * 100) / 100, 1773.66, 'invoice (billed hours x hourly + fuel + wood + GST) = the quote');
+    eq(Math.round(sub / 20 * 100) / 100, 84.46, 'single-line invoice: $84.46 / t, dead-head divided in with the rest');
+    await p.uncheck('#deadheadCb'); await p.waitForTimeout(800);
+    check(!!(await p.$('text=$1658')) && !/incl\. dead-head/.test(await p.textContent('#results')), 'untick: back to $1658, no dead-head');
+  });
+
   await agroup('Q4. Max speed changed in Settings: prices follow', async () => {
     await p.evaluate(() => { settings.speed = 100; saveSettings(); });
     await p.click('#btnCalculate'); await p.waitForTimeout(2500);
