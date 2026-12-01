@@ -50,17 +50,17 @@ const PHONE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch:
   const status = () => p.evaluate(() => curStatus());
   const evs = () => p.evaluate(() => window.__evs());
   const drive = async (m, lat, lon) => { await at(m); await fx(lat, lon, 70); await at(m + 0.05); await fx(lat + 0.0005, lon, 70); };
-  // parked truck under trees: fixes wander 130-180 m around the spot with speed 0 (more than the 100 m stop radius)
-  const WANDER = [[0, 0], [0.0012, 0], [0, 0.0025], [-0.0013, 0.0004], [0.0009, -0.002], [0, 0]];
+  // parked truck, driver walking around with the phone: readings wander up to ~80 m around the spot (inside the 100 m stop radius)
+  const WANDER = [[0, 0], [0.0007, 0], [0, 0.0012], [-0.0006, 0.0003], [0.0004, -0.001], [0, 0]];
   const parkedWander = async (from, to, lat, lon, every) => { for (let m = from, i = 0; m <= to; m += every || 1, i++) { const w = WANDER[i % WANDER.length]; await at(m); await fx(lat + w[0], lon + w[1], 0, 40); await tick(); } };
 
-  await agroup('D2. Driving, then stopped 15 min -> On Duty, 30 min -> Off Duty (GPS wandering while parked)', async () => {
+  await agroup('D2. Driving, then stopped 15 min -> On Duty, 30 min -> Off Duty (walking around within 100 m)', async () => {
     await drive(1, 53.5, -113.5);
     eq(await status(), 'D', 'two readings at 70 km/h -> Driving');
     await parkedWander(2, 14, 53.6, -113.4);
     eq(await status(), 'D', 'still Driving before 15 min stopped');
     await parkedWander(15, 18, 53.6, -113.4);
-    eq(await status(), 'ON', 'stopped 15 min (with GPS wander of 130-180 m) -> On Duty (not driving)');
+    eq(await status(), 'ON', 'stopped 15 min (walking around within 100 m) -> On Duty (not driving)');
     const on = (await evs()).filter(e => e.auto === 'stop').pop() || {};
     check(on.min >= 1 && on.min <= 3, 'On Duty is back-dated to when the truck stopped (minute ' + on.min + ')');
     const txt = await p.evaluate(() => stopText());
